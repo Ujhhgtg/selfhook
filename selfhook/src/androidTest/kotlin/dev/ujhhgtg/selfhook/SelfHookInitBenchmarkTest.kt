@@ -96,19 +96,18 @@ class SelfHookInitBenchmarkTest {
         InstrumentationRegistry.getInstrumentation().sendStatus(0, status)
     }
 
-    private fun readVmRssKb(): Long =
-        runCatching {
-                File("/proc/self/status").useLines { lines ->
-                    lines
-                        .firstOrNull { it.startsWith("VmRSS:") }
-                        ?.removePrefix("VmRSS:")
-                        ?.trim()
-                        ?.split(Regex("\\s+"))
-                        ?.firstOrNull()
-                        ?.toLongOrNull() ?: -1L
-                }
-            }
-            .getOrDefault(-1L)
+    private fun readVmRssKb(): Long = runCatching {
+        File("/proc/self/status").useLines { lines ->
+            lines
+                .firstOrNull { it.startsWith("VmRSS:") }
+                ?.removePrefix("VmRSS:")
+                ?.trim()
+                ?.split(Regex("\\s+"))
+                ?.firstOrNull()
+                ?.toLongOrNull() ?: -1L
+        }
+    }
+        .getOrDefault(-1L)
 
     companion object {
         private const val TAG = "SelfHookBench"
