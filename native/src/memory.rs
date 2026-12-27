@@ -1,6 +1,7 @@
 //! Checked page access and dual-mapped executable allocations.
 
 use anyhow::{Context, Result, bail};
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -152,30 +153,35 @@ struct InitMapsState {
     regions: Option<Vec<Region>>,
 }
 
-static INIT_MAPS_CACHE: Mutex<InitMapsState> = Mutex::new(InitMapsState {
-    depth: 0,
-    regions: None,
-});
+thread_local! {
+    static INIT_MAPS_CACHE: RefCell<InitMapsState> = const {
+        RefCell::new(InitMapsState {
+            depth: 0,
+            regions: None,
+        })
+    };
+}
 
 struct InitCacheGuard;
 
 impl Drop for InitCacheGuard {
     fn drop(&mut self) {
-        let mut state = INIT_MAPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        state.depth = state.depth.saturating_sub(1);
-        if state.depth == 0 {
-            state.regions = None;
-        }
+        INIT_MAPS_CACHE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.depth = state.depth.saturating_sub(1);
+            if state.depth == 0 {
+                state.regions = None;
+            }
+        });
     }
 }
 
-/// Caches `/proc/self/maps` lookups for the duration of `f` (used during `JNI_OnLoad`
-/// where LSPlant hooks multiple `libart.so` entrypoints under `ScopedSuspendAll`).
+/// Caches `/proc/self/maps` lookups on the current thread for the duration of `f` (used during
+/// `JNI_OnLoad` where LSPlant hooks multiple `libart.so` entrypoints under `ScopedSuspendAll`).
 pub fn with_init_cache<T>(f: impl FnOnce() -> T) -> T {
-    {
-        let mut state = INIT_MAPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        state.depth += 1;
-    }
+    INIT_MAPS_CACHE.with(|cell| {
+        cell.borrow_mut().depth += 1;
+    });
     let _guard = InitCacheGuard;
     f()
 }
@@ -209,31 +215,38 @@ fn covers_range(regions: &[Region], range_start: usize, range_end: usize) -> boo
     false
 }
 
-fn regions_for_range(range_start: usize, range_end: usize) -> Result<Vec<Region>> {
-    let cached = {
-        let mut state = INIT_MAPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+fn regions_for_range(
+    range_start: usize,
+    range_end: usize,
+    executable: bool,
+) -> Result<Vec<Region>> {
+    let cached = INIT_MAPS_CACHE.with(|cell| -> Result<Option<Vec<Region>>> {
+        let mut state = cell.borrow_mut();
         if state.depth == 0 {
-            None
-        } else {
-            if state.regions.is_none() {
-                state.regions = Some(mappings()?);
-            }
-            let overlapping = slice_overlapping(
-                state.regions.as_deref().unwrap_or(&[]),
-                range_start,
-                range_end,
-            );
-            if covers_range(&overlapping, range_start, range_end) {
-                Some(overlapping)
-            } else {
-                // Refresh once in case the target lives in a mapping created after the snapshot.
-                let fresh = mappings()?;
-                let overlapping = slice_overlapping(&fresh, range_start, range_end);
-                state.regions = Some(fresh);
-                Some(overlapping)
-            }
+            return Ok(None);
         }
-    };
+        if state.regions.is_none() {
+            state.regions = Some(mappings()?);
+        }
+        let overlapping = slice_overlapping(
+            state.regions.as_deref().unwrap_or(&[]),
+            range_start,
+            range_end,
+        );
+        let exec_ok = !executable
+            || overlapping
+                .iter()
+                .all(|r| r.protection & libc::PROT_EXEC != 0);
+        if covers_range(&overlapping, range_start, range_end) && exec_ok {
+            Ok(Some(overlapping))
+        } else {
+            // Refresh once in case the target lives in a mapping created or remapped after the snapshot.
+            let fresh = mappings()?;
+            let overlapping = slice_overlapping(&fresh, range_start, range_end);
+            state.regions = Some(fresh);
+            Ok(Some(overlapping))
+        }
+    })?;
     match cached {
         Some(regions) => Ok(regions),
         None => find_mappings(range_start, range_end),
@@ -416,7 +429,7 @@ impl Access {
         }
         let mut cursor = address;
         let mut selected = Vec::new();
-        for region in regions_for_range(address, end)? {
+        for region in regions_for_range(address, end, executable)? {
             if region.end <= cursor {
                 continue;
             }
@@ -751,6 +764,6 @@ mod tests {
             );
             assert!(second.executable.abs_diff(first.executable) < BRANCH_REACH);
         });
-        assert!(INIT_MAPS_CACHE.lock().unwrap().regions.is_none());
+        INIT_MAPS_CACHE.with(|cell| assert!(cell.borrow().regions.is_none()));
     }
 }
