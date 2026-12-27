@@ -1,0 +1,23 @@
+[package]
+name = "selfhook-native"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[lib]
+name = "selfhook"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+jni-sys = "0.4"
+libc = "0.2"
+
+[build-dependencies]
+cmake = "0.1"
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+strip = "symbols"
+panic = "abort"
