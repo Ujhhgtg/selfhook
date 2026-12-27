@@ -39,9 +39,9 @@ fn prepare(target: usize, replacement: usize) -> Result<Hook> {
     {
         bail!("invalid inline hook addresses");
     }
-    let first = memory::read(target, 4, true)?;
+    let displaced = memory::read(target, aarch64::MAX_ENTRY_WORDS * 4, true)?;
     let first = u32::from_le_bytes(
-        first
+        displaced[..4]
             .try_into()
             .map_err(|_| anyhow!("invalid instruction"))?,
     );
@@ -50,10 +50,6 @@ fn prepare(target: usize, replacement: usize) -> Result<Hook> {
     let veneer = backup + VENEER_OFFSET;
     let patch = aarch64::entry_patch(target as u64, veneer as u64, aarch64::landing_pad(first))
         .map_err(|error| anyhow!("entry encoding: {error:?}"))?;
-    let displaced = memory::read(target, aarch64::MAX_ENTRY_WORDS * 4, true)?;
-    if displaced[..4] != first.to_le_bytes() {
-        bail!("target changed while selecting its entry patch");
-    }
     let original = displaced[..patch.len()].to_vec();
     let words: Vec<_> = displaced
         .as_chunks::<4>()

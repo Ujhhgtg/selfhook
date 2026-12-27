@@ -5,14 +5,15 @@ mod elf;
 mod inline_hook;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod logging;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod memory;
 
 #[cfg(target_os = "android")]
 mod android_entry {
-    use crate::{elf::ArtSymbolResolver, inline_hook, loge, logi};
+    use crate::{elf::ArtSymbolResolver, inline_hook, loge, logi, memory};
     use jni_sys::{JNI_ERR, JNI_OK, JNI_VERSION_1_6, JNIEnv, JavaVM, jint};
     use std::ffi::{c_char, c_void};
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicPtr, Ordering};
 
     type SymbolResolverFn = unsafe extern "C" fn(*const c_char, usize, bool) -> *mut c_void;
     type InlineHookFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
@@ -27,7 +28,22 @@ mod android_entry {
         ) -> bool;
     }
 
-    static ART_SYMBOLS: OnceLock<ArtSymbolResolver> = OnceLock::new();
+    static ACTIVE_ART_SYMBOLS: AtomicPtr<ArtSymbolResolver> = AtomicPtr::new(std::ptr::null_mut());
+
+    struct ActiveResolverGuard;
+
+    impl ActiveResolverGuard {
+        fn new(resolver: &ArtSymbolResolver) -> Self {
+            ACTIVE_ART_SYMBOLS.store(std::ptr::from_ref(resolver).cast_mut(), Ordering::Release);
+            Self
+        }
+    }
+
+    impl Drop for ActiveResolverGuard {
+        fn drop(&mut self) {
+            ACTIVE_ART_SYMBOLS.store(std::ptr::null_mut(), Ordering::Release);
+        }
+    }
 
     unsafe extern "C" fn resolve_symbol(
         name: *const c_char,
@@ -41,9 +57,11 @@ mod android_entry {
         let Ok(name) = std::str::from_utf8(bytes) else {
             return std::ptr::null_mut();
         };
-        ART_SYMBOLS.get().map_or(std::ptr::null_mut(), |symbols| {
-            symbols.resolve(name, prefix) as *mut c_void
-        })
+        let ptr = ACTIVE_ART_SYMBOLS.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { (&*ptr).resolve(name, prefix) as *mut c_void }
     }
 
     #[unsafe(no_mangle)]
@@ -58,25 +76,29 @@ mod android_entry {
         }
         let env = env_ptr.cast::<JNIEnv>();
 
-        let resolver_fn: Option<SymbolResolverFn> = match ArtSymbolResolver::load() {
-            Some(symbols) => {
-                let _ = ART_SYMBOLS.set(symbols);
-                Some(resolve_symbol)
-            }
-            None => {
-                loge!("failed to load ART ELF symbol table");
-                None
-            }
-        };
+        let resolver = ArtSymbolResolver::load();
+        let (guard, resolver_fn): (Option<ActiveResolverGuard>, Option<SymbolResolverFn>) =
+            match resolver.as_ref() {
+                Some(symbols) => (
+                    Some(ActiveResolverGuard::new(symbols)),
+                    Some(resolve_symbol),
+                ),
+                None => {
+                    loge!("failed to load ART ELF symbol table");
+                    (None, None)
+                }
+            };
 
-        let ok = unsafe {
+        let ok = memory::with_init_cache(|| unsafe {
             selfhook_bridge_init(
                 env,
                 resolver_fn,
                 Some(inline_hook::hook),
                 Some(inline_hook::unhook),
             )
-        };
+        });
+        drop(guard);
+        drop(resolver);
         if ok {
             logi!("LSPlant initialized");
         } else {

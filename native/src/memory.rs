@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const PROT_BTI: i32 = 0x10;
@@ -30,49 +31,291 @@ pub fn page_size() -> Result<usize> {
     Ok(page as usize)
 }
 
+#[inline]
+fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: usize = 0;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => return None,
+        };
+        value = value.checked_mul(16)?.checked_add(digit)?;
+    }
+    Some(value)
+}
+
+#[inline]
+fn parse_range_prefix(line: &[u8]) -> Option<(usize, usize, &[u8])> {
+    let dash = line.iter().position(|&b| b == b'-')?;
+    let start = parse_hex_usize(&line[..dash])?;
+    let after_dash = &line[dash + 1..];
+    let end_len = after_dash
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(after_dash.len());
+    let end = parse_hex_usize(&after_dash[..end_len])?;
+    Some((start, end, &after_dash[end_len..]))
+}
+
+#[inline]
+fn parse_perms(rest: &[u8]) -> Result<i32> {
+    let trimmed = rest
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|pos| &rest[pos..])
+        .unwrap_or(&[]);
+    let perm_len = trimmed
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    if perm_len != 4 {
+        bail!("invalid process mapping");
+    }
+    let perms = &trimmed[..4];
+    Ok(if perms[0] == b'r' { libc::PROT_READ } else { 0 }
+        | if perms[1] == b'w' {
+            libc::PROT_WRITE
+        } else {
+            0
+        }
+        | if perms[2] == b'x' { libc::PROT_EXEC } else { 0 })
+}
+
 pub fn mappings() -> Result<Vec<Region>> {
-    let bytes = std::fs::read("/proc/self/maps").context("read process mappings")?;
-    let text = String::from_utf8_lossy(&bytes);
-    parse_mappings(&text)
+    let file = std::fs::File::open("/proc/self/maps").context("read process mappings")?;
+    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut line = Vec::with_capacity(256);
+    let mut regions = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let Some((start, end, rest)) = parse_range_prefix(&line) else {
+            continue;
+        };
+        if start >= end {
+            bail!("invalid process mapping");
+        }
+        let protection = parse_perms(rest)?;
+        regions.push(Region {
+            start,
+            end,
+            protection,
+        });
+    }
+    if regions.is_empty() {
+        bail!("no process mappings");
+    }
+    Ok(regions)
+}
+
+fn find_mappings(range_start: usize, range_end: usize) -> Result<Vec<Region>> {
+    let file = std::fs::File::open("/proc/self/maps").context("read process mappings")?;
+    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut line = Vec::with_capacity(256);
+    let mut regions = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let Some((start, end, rest)) = parse_range_prefix(&line) else {
+            continue;
+        };
+        if start >= range_end {
+            break;
+        }
+        if end <= range_start {
+            continue;
+        }
+        if start >= end {
+            bail!("invalid process mapping");
+        }
+        let protection = parse_perms(rest)?;
+        regions.push(Region {
+            start,
+            end,
+            protection,
+        });
+    }
+    Ok(regions)
+}
+
+struct InitMapsState {
+    depth: usize,
+    regions: Option<Vec<Region>>,
+}
+
+static INIT_MAPS_CACHE: Mutex<InitMapsState> = Mutex::new(InitMapsState {
+    depth: 0,
+    regions: None,
+});
+
+struct InitCacheGuard;
+
+impl Drop for InitCacheGuard {
+    fn drop(&mut self) {
+        let mut state = INIT_MAPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            state.regions = None;
+        }
+    }
+}
+
+/// Caches `/proc/self/maps` lookups for the duration of `f` (used during `JNI_OnLoad`
+/// where LSPlant hooks multiple `libart.so` entrypoints under `ScopedSuspendAll`).
+pub fn with_init_cache<T>(f: impl FnOnce() -> T) -> T {
+    {
+        let mut state = INIT_MAPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        state.depth += 1;
+    }
+    let _guard = InitCacheGuard;
+    f()
+}
+
+fn slice_overlapping(all: &[Region], range_start: usize, range_end: usize) -> Vec<Region> {
+    let idx = all.partition_point(|r| r.end <= range_start);
+    let mut out = Vec::new();
+    for region in &all[idx..] {
+        if region.start >= range_end {
+            break;
+        }
+        out.push(region.clone());
+    }
+    out
+}
+
+fn covers_range(regions: &[Region], range_start: usize, range_end: usize) -> bool {
+    let mut cursor = range_start;
+    for region in regions {
+        if region.end <= cursor {
+            continue;
+        }
+        if region.start > cursor {
+            return false;
+        }
+        cursor = region.end.min(range_end);
+        if cursor == range_end {
+            return true;
+        }
+    }
+    false
+}
+
+fn regions_for_range(range_start: usize, range_end: usize) -> Result<Vec<Region>> {
+    let cached = {
+        let mut state = INIT_MAPS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.depth == 0 {
+            None
+        } else {
+            if state.regions.is_none() {
+                state.regions = Some(mappings()?);
+            }
+            let overlapping = slice_overlapping(
+                state.regions.as_deref().unwrap_or(&[]),
+                range_start,
+                range_end,
+            );
+            if covers_range(&overlapping, range_start, range_end) {
+                Some(overlapping)
+            } else {
+                // Refresh once in case the target lives in a mapping created after the snapshot.
+                let fresh = mappings()?;
+                let overlapping = slice_overlapping(&fresh, range_start, range_end);
+                state.regions = Some(fresh);
+                Some(overlapping)
+            }
+        }
+    };
+    match cached {
+        Some(regions) => Ok(regions),
+        None => find_mappings(range_start, range_end),
+    }
+}
+
+fn hardware_supports_guarded_pages(selected: &[Region]) -> bool {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "aarch64"
+    ))]
+    {
+        static HWCAP2: OnceLock<libc::c_ulong> = OnceLock::new();
+        let hwcap2 = *HWCAP2.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP2) });
+        const HWCAP2_BTI: libc::c_ulong = 1 << 17;
+        const HWCAP2_MTE: libc::c_ulong = 1 << 18;
+        let has_mte = hwcap2 & HWCAP2_MTE != 0;
+        let has_bti = hwcap2 & HWCAP2_BTI != 0;
+        has_mte || (has_bti && selected.iter().any(|r| r.protection & libc::PROT_EXEC != 0))
+    }
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "aarch64"
+    )))]
+    {
+        let _ = selected;
+        true
+    }
 }
 
 // Only permission changes need VmFlags; readable code and allocation-hole
 // searches use maps without generating page accounting for every VMA.
-fn guarded_mappings(start: usize, end: usize) -> Result<Vec<Region>> {
-    let input = BufReader::new(std::fs::File::open("/proc/self/smaps")?);
-    let mut selected = String::new();
+fn guarded_mappings(range_start: usize, range_end: usize) -> Result<Vec<Region>> {
+    let file = std::fs::File::open("/proc/self/smaps")?;
+    let mut input = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::with_capacity(256);
+    let mut regions: Vec<Region> = Vec::new();
     let mut inside = false;
-    for line in input.lines() {
-        let line = line?;
-        if let Some((left, right)) = line
-            .split_whitespace()
-            .next()
-            .and_then(|part| part.split_once('-'))
-            && let (Ok(low), Ok(high)) = (
-                usize::from_str_radix(left, 16),
-                usize::from_str_radix(right, 16),
-            )
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if let Some(flags) = line.strip_prefix(b"VmFlags:") {
+            if inside && let Some(region) = regions.last_mut() {
+                for flag in flags.split(|b| b.is_ascii_whitespace()) {
+                    region.protection |= match flag {
+                        b"bt" => PROT_BTI,
+                        b"mt" => PROT_MTE,
+                        _ => 0,
+                    };
+                }
+            }
+            continue;
+        }
+        if line.first().is_some_and(u8::is_ascii_hexdigit)
+            && let Some((low, high, rest)) = parse_range_prefix(&line)
         {
-            if low >= end {
+            if low >= range_end {
                 break;
             }
-            inside = high > start;
-        }
-        if inside
-            && (line.starts_with("VmFlags:")
-                || line.as_bytes().first().is_some_and(u8::is_ascii_hexdigit)
-                    && line
-                        .split_whitespace()
-                        .next()
-                        .is_some_and(|part| part.contains('-')))
-        {
-            selected.push_str(&line);
-            selected.push('\n');
+            inside = high > range_start;
+            if inside {
+                if low >= high {
+                    bail!("invalid process mapping");
+                }
+                let protection = parse_perms(rest)?;
+                regions.push(Region {
+                    start: low,
+                    end: high,
+                    protection,
+                });
+            }
         }
     }
-    parse_mappings(&selected)
+    if regions.is_empty() {
+        bail!("no process mappings");
+    }
+    Ok(regions)
 }
 
+#[cfg(test)]
 fn parse_mappings(text: &str) -> Result<Vec<Region>> {
     let mut regions: Vec<Region> = Vec::new();
     for line in text.lines() {
@@ -88,30 +331,13 @@ fn parse_mappings(text: &str) -> Result<Vec<Region>> {
             }
             continue;
         }
-        let mut fields = line.split_whitespace();
-        let Some((start, end)) = fields.next().and_then(|field| field.split_once('-')) else {
+        let Some((start, end, rest)) = parse_range_prefix(line.as_bytes()) else {
             continue;
         };
-        let (Ok(start), Ok(end)) = (
-            usize::from_str_radix(start, 16),
-            usize::from_str_radix(end, 16),
-        ) else {
-            continue;
-        };
-        let perms = fields
-            .next()
-            .context("missing mapping permissions")?
-            .as_bytes();
-        if perms.len() != 4 || start >= end {
+        if start >= end {
             bail!("invalid process mapping");
         }
-        let protection = if perms[0] == b'r' { libc::PROT_READ } else { 0 }
-            | if perms[1] == b'w' {
-                libc::PROT_WRITE
-            } else {
-                0
-            }
-            | if perms[2] == b'x' { libc::PROT_EXEC } else { 0 };
+        let protection = parse_perms(rest)?;
         regions.push(Region {
             start,
             end,
@@ -130,6 +356,9 @@ fn fill_guarded_protections(selected: &mut [Region]) -> Result<()> {
     let (Some(first), Some(last)) = (selected.first(), selected.last()) else {
         return Ok(());
     };
+    if !hardware_supports_guarded_pages(selected) {
+        return Ok(());
+    }
     let (range_start, range_end) = (first.start, last.end);
     {
         let cache = SMAPS_CACHE.lock().unwrap();
@@ -187,7 +416,7 @@ impl Access {
         }
         let mut cursor = address;
         let mut selected = Vec::new();
-        for region in mappings()? {
+        for region in regions_for_range(address, end)? {
             if region.end <= cursor {
                 continue;
             }
@@ -277,6 +506,8 @@ pub struct CodeMemory {
     size: usize,
 }
 
+static NEAR_ALLOC_HINT: AtomicUsize = AtomicUsize::new(0);
+
 impl CodeMemory {
     pub fn allocate(near: Option<usize>, required: bool) -> Result<Self> {
         let size = page_size()?;
@@ -320,11 +551,27 @@ impl CodeMemory {
         let allocate_rx = || -> Result<usize> {
             if let Some(near) = near {
                 let fits = |address: usize| address.abs_diff(near) < BRANCH_REACH;
+                let cached = NEAR_ALLOC_HINT.load(Ordering::Relaxed);
+                if cached != 0 && (cached & (size - 1)) == 0 && fits(cached) {
+                    let p = rx(cached, true);
+                    if p != libc::MAP_FAILED {
+                        let addr = p as usize;
+                        if fits(addr) {
+                            NEAR_ALLOC_HINT.store(addr.wrapping_add(size), Ordering::Relaxed);
+                            return Ok(addr);
+                        }
+                        unsafe {
+                            libc::munmap(p, size);
+                        }
+                    }
+                }
                 let hint = near & !(size - 1);
                 let p = rx(hint, false);
                 if p != libc::MAP_FAILED {
-                    if fits(p as usize) {
-                        return Ok(p as usize);
+                    let addr = p as usize;
+                    if fits(addr) {
+                        NEAR_ALLOC_HINT.store(addr.wrapping_add(size), Ordering::Relaxed);
+                        return Ok(addr);
                     }
                     unsafe {
                         libc::munmap(p, size);
@@ -345,8 +592,10 @@ impl CodeMemory {
                 for address in candidates {
                     let p = rx(address, true);
                     if p != libc::MAP_FAILED {
-                        if fits(p as usize) {
-                            return Ok(p as usize);
+                        let addr = p as usize;
+                        if fits(addr) {
+                            NEAR_ALLOC_HINT.store(addr.wrapping_add(size), Ordering::Relaxed);
+                            return Ok(addr);
                         }
                         unsafe {
                             libc::munmap(p, size);
@@ -482,5 +731,26 @@ mod tests {
         unsafe {
             libc::munmap(p, page * 2);
         }
+    }
+
+    #[test]
+    fn init_cache_serves_existing_and_newly_mapped_regions() {
+        let first = CodeMemory::allocate(None, false).unwrap();
+        first.publish(&[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        with_init_cache(|| {
+            assert_eq!(
+                read(first.executable, 4, true).unwrap(),
+                [0xde, 0xad, 0xbe, 0xef]
+            );
+            // Mapping created while init cache is active must still resolve via cache refresh.
+            let second = CodeMemory::allocate(Some(first.executable), false).unwrap();
+            second.publish(&[0xca, 0xfe, 0xba, 0xbe]).unwrap();
+            assert_eq!(
+                read(second.executable, 4, true).unwrap(),
+                [0xca, 0xfe, 0xba, 0xbe]
+            );
+            assert!(second.executable.abs_diff(first.executable) < BRANCH_REACH);
+        });
+        assert!(INIT_MAPS_CACHE.lock().unwrap().regions.is_none());
     }
 }
